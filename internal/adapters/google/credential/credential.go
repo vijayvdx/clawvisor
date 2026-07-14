@@ -23,6 +23,13 @@ type Stored struct {
 	Expiry        time.Time `json:"expiry"`
 	Scopes        []string  `json:"scopes"`
 	ScopesGranted bool      `json:"scopes_granted,omitempty"`
+	// OAuthClient is the named OAuth client key (see the named Google client
+	// registry in pkg/adapters) that issued this credential's refresh token.
+	// Empty means the primary client — every credential stored before named
+	// clients existed parses as primary, so old vault entries keep working.
+	// Token refresh MUST use the issuing client: Google binds refresh tokens
+	// to the client that issued them.
+	OAuthClient string `json:"oauth_client,omitempty"`
 }
 
 // Parse unmarshals vault credential bytes into a Stored credential.
@@ -61,6 +68,33 @@ func FromToken(token *oauth2.Token, scopes []string, scopesGranted bool) ([]byte
 		ScopesGranted: scopesGranted,
 	}
 	return json.Marshal(c)
+}
+
+// OAuthClientKey extracts the issuing named-client key from raw credential
+// bytes without a full parse. Returns "" (primary client) for credentials
+// that predate named clients or aren't valid JSON — the caller falls back
+// to today's behavior in both cases.
+func OAuthClientKey(credBytes []byte) string {
+	var probe struct {
+		OAuthClient string `json:"oauth_client"`
+	}
+	if err := json.Unmarshal(credBytes, &probe); err != nil {
+		return ""
+	}
+	return probe.OAuthClient
+}
+
+// SetOAuthClient stamps the issuing named-client key into stored credential
+// bytes. Round-trips through a map rather than Stored so fields outside the
+// Stored schema (e.g. token_path credentials from non-Google providers)
+// survive unchanged.
+func SetOAuthClient(credBytes []byte, key string) ([]byte, error) {
+	var m map[string]any
+	if err := json.Unmarshal(credBytes, &m); err != nil {
+		return nil, fmt.Errorf("google credential: invalid JSON: %w", err)
+	}
+	m["oauth_client"] = key
+	return json.Marshal(m)
 }
 
 // ToOAuth2Token converts the stored credential to an oauth2.Token.

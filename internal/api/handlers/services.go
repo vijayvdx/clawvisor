@@ -60,6 +60,7 @@ type oauthStateEntry struct {
 	Scopes       []string          // merged scopes for this OAuth flow
 	Config       map[string]string // per-service variable values (may be nil)
 	TokenPath    string            // JSON path to access token in token response (e.g. "authed_user.access_token")
+	OAuthClient  string            // named OAuth client key ("" = primary); the callback must exchange with the same client that built the consent URL
 	ExpiresAt    time.Time
 }
 
@@ -519,6 +520,22 @@ func (h *ServicesHandler) OAuthCallback(w http.ResponseWriter, r *http.Request) 
 	}
 
 	oauthCfg := adapter.OAuthConfig()
+	if oauthCfg == nil {
+		oauthPopupClose(w, "Service OAuth is not configured.", "")
+		return
+	}
+	// Exchange with the same client that built the consent URL — Google binds
+	// authorization codes (and the refresh tokens they yield) to the client.
+	if entry.OAuthClient != "" {
+		clientID, clientSecret, err := adapters.NamedGoogleOAuthClient(entry.OAuthClient)
+		if err != nil {
+			h.logger.Warn("oauth callback: named client not configured", "client", entry.OAuthClient, "err", err)
+			oauthPopupClose(w, fmt.Sprintf("OAuth client %q is no longer configured on the server.", entry.OAuthClient), "")
+			return
+		}
+		oauthCfg.ClientID = clientID
+		oauthCfg.ClientSecret = clientSecret
+	}
 	oauthCfg.RedirectURL = h.oauthRedirectURL()
 	// Use the merged scopes stored during URL generation.
 	if len(entry.Scopes) > 0 {
@@ -526,6 +543,11 @@ func (h *ServicesHandler) OAuthCallback(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var credBytes []byte
+	// issuingClient tracks which OAuth client the stored refresh token is
+	// bound to. It starts as the client used for this exchange but follows
+	// the refresh token: when Google returns no new refresh token and we
+	// keep the existing credential's, the existing token's issuer wins.
+	issuingClient := entry.OAuthClient
 	alias := entry.Alias
 	if alias == "" {
 		alias = "default"
@@ -576,7 +598,9 @@ func (h *ServicesHandler) OAuthCallback(w http.ResponseWriter, r *http.Request) 
 		if len(scopes) == 0 {
 			scopes = adapter.RequiredScopes()
 		}
-		existingRefreshToken := h.loadExistingRefreshToken(r.Context(), entry.UserID, entry.ServiceID, alias)
+		// Named OAuth clients are Google-only and Google never uses a custom
+		// token path, so no issuer tracking is needed on this branch.
+		existingRefreshToken, _ := h.loadExistingRefreshToken(r.Context(), entry.UserID, entry.ServiceID, alias)
 		credBytes, err = credentialFromTokenPathResponse(rawResp, entry.TokenPath, scopes, existingRefreshToken, time.Now())
 		if err != nil {
 			if errors.Is(err, errEmptyAccessToken) {
@@ -616,8 +640,9 @@ func (h *ServicesHandler) OAuthCallback(w http.ResponseWriter, r *http.Request) 
 		}
 
 		if token.RefreshToken == "" {
-			if existing := h.loadExistingRefreshToken(r.Context(), entry.UserID, entry.ServiceID, alias); existing != "" {
+			if existing, existingClient := h.loadExistingRefreshToken(r.Context(), entry.UserID, entry.ServiceID, alias); existing != "" {
 				token.RefreshToken = existing
+				issuingClient = existingClient
 			}
 		}
 
@@ -627,6 +652,19 @@ func (h *ServicesHandler) OAuthCallback(w http.ResponseWriter, r *http.Request) 
 			oauthPopupClose(w, "Failed to process credential.", "")
 			return
 		}
+	}
+
+	// Record which OAuth client issued this credential — token refresh must
+	// go through the same client (Google refresh tokens are bound to it).
+	// Credentials from the primary client stay unstamped for backward compat.
+	if issuingClient != "" {
+		stamped, err := credential.SetOAuthClient(credBytes, issuingClient)
+		if err != nil {
+			h.logger.Warn("credential oauth_client stamp failed", "service", entry.ServiceID, "err", err)
+			oauthPopupClose(w, "Failed to process credential.", "")
+			return
+		}
+		credBytes = stamped
 	}
 
 	// Auto-detect identity (e.g. email) before storing so the vault key is correct.
@@ -696,11 +734,107 @@ if(window.opener){try{window.opener.postMessage({type:'clawvisor_oauth_done'},'*
 </script></body></html>`, cliCallbackSnippet)
 }
 
+// oauthFlowOptions carries the caller-supplied knobs for starting an OAuth
+// activation flow. Shared by Activate (POST, JSON body) and ActivateURL
+// (GET, query params) so both endpoints set up identical state entries.
+type oauthFlowOptions struct {
+	Alias        string
+	NewAccount   bool              // force account chooser + placeholder alias (identity resolved after callback)
+	OAuthClient  string            // named OAuth client key ("" = primary)
+	PendingReqID string
+	Config       map[string]string // per-service variable values (may be nil)
+}
+
+// startOAuthActivation validates the flow options, stores the OAuth state
+// entry, and returns the provider consent URL. When the user already holds a
+// credential with all required scopes (and this isn't a new-account flow), it
+// returns alreadyAuthorized=true with no URL. On failure it writes the HTTP
+// error response itself and returns ok=false.
+func (h *ServicesHandler) startOAuthActivation(
+	w http.ResponseWriter,
+	r *http.Request,
+	userID, serviceID string,
+	adapter adapters.Adapter,
+	opts oauthFlowOptions,
+) (authURL string, alreadyAuthorized, ok bool) {
+	alias := opts.Alias
+	if alias == "" {
+		alias = "default"
+	}
+	if !validAlias(alias) {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "alias contains invalid characters (allowed: a-z, A-Z, 0-9, _, -, ., @, +)")
+		return "", false, false
+	}
+
+	oauthCfg := adapter.OAuthConfig()
+	if oauthCfg == nil {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "service does not use OAuth2")
+		return "", false, false
+	}
+
+	// Resolve the named OAuth client up front so a typo'd key fails with a
+	// 400 here instead of a broken Google error page after the redirect.
+	clientKey := strings.ToLower(strings.TrimSpace(opts.OAuthClient))
+	if clientKey != "" {
+		// Named clients are Google OAuth apps — refuse them for other
+		// providers rather than sending Google credentials to, say, Slack.
+		if !strings.Contains(oauthCfg.Endpoint.AuthURL, "google.com") {
+			writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "oauth_client is only supported for Google services")
+			return "", false, false
+		}
+		clientID, clientSecret, err := adapters.NamedGoogleOAuthClient(clientKey)
+		if err != nil {
+			known := adapters.NamedGoogleOAuthClientKeys()
+			msg := fmt.Sprintf("unknown oauth_client %q", clientKey)
+			if len(known) > 0 {
+				msg += fmt.Sprintf(" (configured clients: %s)", strings.Join(known, ", "))
+			} else {
+				msg += " (no named clients configured — set GOOGLE_CLIENT_ID__<KEY> and GOOGLE_CLIENT_SECRET__<KEY>)"
+			}
+			writeError(w, http.StatusBadRequest, "INVALID_REQUEST", msg)
+			return "", false, false
+		}
+		oauthCfg.ClientID = clientID
+		oauthCfg.ClientSecret = clientSecret
+	}
+	oauthCfg.RedirectURL = h.oauthRedirectURL()
+
+	mergedScopes, authorized := h.resolveOAuthScopes(r.Context(), userID, serviceID, alias, adapter)
+	if authorized && !opts.NewAccount {
+		// Scopes already granted — just ensure service_meta exists.
+		_ = h.st.UpsertServiceMeta(r.Context(), userID, serviceID, alias, time.Now())
+		return "", true, true
+	}
+
+	// When adding a new account, use a placeholder alias — the real identity
+	// will be resolved from the credential after the OAuth callback completes.
+	if opts.NewAccount {
+		alias = "default"
+	}
+
+	stateToken := uuid.New().String()
+	h.oauthStore.StoreOAuth(stateToken, oauthStateEntry{
+		UserID:       userID,
+		ServiceID:    serviceID,
+		Alias:        alias,
+		PendingReqID: opts.PendingReqID,
+		Config:       opts.Config,
+		Scopes:       mergedScopes,
+		TokenPath:    adapterTokenPath(adapter),
+		OAuthClient:  clientKey,
+		ExpiresAt:    time.Now().Add(10 * time.Minute),
+	})
+
+	oauthCfg.Scopes = mergedScopes
+	selectAccount := opts.NewAccount || (alias != "" && alias != "default")
+	return oauthAuthURL(oauthCfg, stateToken, selectAccount, adapterScopeParam(adapter)), false, true
+}
+
 // Activate is a unified activation endpoint.
 // For OAuth services: returns the OAuth authorization URL as JSON (no redirect).
 // For API key services: delegates to ActivateWithKey.
 //
-// POST /api/services/{serviceID}/activate
+// POST /api/services/{serviceID}/activate[?oauth_client=ec]
 // Auth: user JWT
 // OAuth body: {} or {"pending_request_id": "..."} — returns {"url": "https://..."}
 // API key body: {"token": "ghp_..."} — returns {"status": "activated", "service": "..."}
@@ -731,40 +865,23 @@ func (h *ServicesHandler) Activate(w http.ResponseWriter, r *http.Request) {
 			Config           map[string]string `json:"config,omitempty"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body) // body is optional
-		alias := body.Alias
-		if alias == "" {
-			alias = "default"
-		}
-		if !validAlias(alias) {
-			writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "alias contains invalid characters (allowed: a-z, A-Z, 0-9, _, -, ., @, +)")
+
+		authURL, alreadyAuthorized, ok := h.startOAuthActivation(w, r, user.ID, serviceID, adapter, oauthFlowOptions{
+			Alias:        body.Alias,
+			OAuthClient:  r.URL.Query().Get("oauth_client"),
+			PendingReqID: body.PendingRequestID,
+			Config:       body.Config,
+		})
+		if !ok {
 			return
 		}
-
-		mergedScopes, alreadyAuthorized := h.resolveOAuthScopes(r.Context(), user.ID, serviceID, alias, adapter)
 		if alreadyAuthorized {
-			_ = h.st.UpsertServiceMeta(r.Context(), user.ID, serviceID, alias, time.Now())
 			writeJSON(w, http.StatusOK, map[string]any{
 				"already_authorized": true,
 				"service":            serviceID,
 			})
 			return
 		}
-
-		stateToken := uuid.New().String()
-		h.oauthStore.StoreOAuth(stateToken, oauthStateEntry{
-			UserID:       user.ID,
-			ServiceID:    serviceID,
-			Alias:        alias,
-			PendingReqID: body.PendingRequestID,
-			Config:       body.Config,
-			Scopes:       mergedScopes,
-			TokenPath:    adapterTokenPath(adapter),
-			ExpiresAt:    time.Now().Add(10 * time.Minute),
-		})
-		oauthCfg := adapter.OAuthConfig()
-		oauthCfg.RedirectURL = h.oauthRedirectURL()
-		oauthCfg.Scopes = mergedScopes
-		authURL := oauthAuthURL(oauthCfg, stateToken, alias != "" && alias != "default", adapterScopeParam(adapter))
 		writeJSON(w, http.StatusOK, map[string]string{"url": authURL})
 		return
 	}
@@ -788,6 +905,63 @@ func (h *ServicesHandler) Activate(w http.ResponseWriter, r *http.Request) {
 
 	// API key service: delegate to the existing activate-key handler.
 	h.ActivateWithKey(w, r)
+}
+
+// ActivateURL is a browser-friendly wrapper around Activate for OAuth
+// services: it performs the same state-entry setup and 302-redirects
+// straight to the provider consent URL. This lets an operator start a flow
+// by visiting a URL while logged into the dashboard — no JS fetch required —
+// which is the intended way to connect an account via a named OAuth client
+// (e.g. a second Google account whose org can't consent to the primary app).
+//
+// GET /api/services/{serviceID}/activate-url?alias=&new_account=true&oauth_client=ec
+// Auth: user JWT (same middleware as Activate)
+// Response: 302 to the consent URL, or {"already_authorized": true, ...}
+func (h *ServicesHandler) ActivateURL(w http.ResponseWriter, r *http.Request) {
+	h.sweepExpiredOAuthStates()
+
+	user := middleware.UserFromContext(r.Context())
+	if user == nil {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "not authenticated")
+		return
+	}
+
+	serviceID := r.PathValue("serviceID")
+	if serviceID == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "serviceID is required")
+		return
+	}
+
+	adapter, ok := h.adapterReg.Get(serviceID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", fmt.Sprintf("service %q not found", serviceID))
+		return
+	}
+
+	q := r.URL.Query()
+	var flowConfig map[string]string
+	if raw := q.Get("config"); raw != "" {
+		_ = json.Unmarshal([]byte(raw), &flowConfig)
+	}
+
+	authURL, alreadyAuthorized, ok := h.startOAuthActivation(w, r, user.ID, serviceID, adapter, oauthFlowOptions{
+		Alias:        q.Get("alias"),
+		NewAccount:   q.Get("new_account") == "true",
+		OAuthClient:  q.Get("oauth_client"),
+		PendingReqID: q.Get("pending_request_id"),
+		Config:       flowConfig,
+	})
+	if !ok {
+		return
+	}
+	if alreadyAuthorized {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"already_authorized": true,
+			"service":            serviceID,
+		})
+		return
+	}
+	http.Redirect(w, r, authURL, http.StatusFound)
 }
 
 // ActivateWithKey activates a non-OAuth service (e.g. GitHub) using an API key.
@@ -1317,17 +1491,20 @@ func oauthAuthURL(cfg *oauth2.Config, stateToken string, selectAccount bool, sco
 
 // loadExistingRefreshToken retrieves the refresh token from an existing vault
 // credential, if any. Google may not re-issue a refresh token on re-consent.
-func (h *ServicesHandler) loadExistingRefreshToken(ctx context.Context, userID, serviceID, alias string) string {
+// Also returns the named OAuth client key that issued that refresh token
+// ("" = primary) — a reused refresh token keeps its original issuer binding,
+// so callers that fall back to the existing token must also keep its client.
+func (h *ServicesHandler) loadExistingRefreshToken(ctx context.Context, userID, serviceID, alias string) (refreshToken, oauthClient string) {
 	vKey := h.adapterReg.VaultKeyWithAlias(serviceID, alias)
 	existingBytes, err := h.vault.Get(ctx, userID, vKey)
 	if err != nil || len(existingBytes) == 0 {
-		return ""
+		return "", ""
 	}
 	cred, err := credential.Parse(existingBytes)
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	return cred.RefreshToken
+	return cred.RefreshToken, cred.OAuthClient
 }
 
 // removeAdapterScopes strips the adapter's RequiredScopes from the stored
@@ -1894,11 +2071,14 @@ func (h *ServicesHandler) PKCEFlowCallback(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	// PKCE flows use their own per-service client IDs, never named Google
+	// clients — only the refresh token carry-over matters here.
+	existingRefreshToken, _ := h.loadExistingRefreshToken(r.Context(), entry.UserID, entry.ServiceID, alias)
 	credBytes, err := credentialFromTokenPathResponse(
 		rawResp,
 		entry.TokenPath,
 		adapter.RequiredScopes(),
-		h.loadExistingRefreshToken(r.Context(), entry.UserID, entry.ServiceID, alias),
+		existingRefreshToken,
 		time.Now(),
 	)
 	if err != nil {

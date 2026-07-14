@@ -1574,6 +1574,14 @@ func executeAdapterRequest(
 		}
 	}
 
+	// Credentials issued by a named OAuth client must be refreshed with that
+	// client before the adapter runs — the adapter's own token source uses
+	// the primary client, which cannot refresh them.
+	cred, err = ensureIssuingOAuthClient(ctx, v, adapter, userID, vKey, cred)
+	if err != nil {
+		return nil, err
+	}
+
 	// Fetch per-user service config (variable values) if stored.
 	var config map[string]string
 	if st != nil {

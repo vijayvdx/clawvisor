@@ -112,6 +112,7 @@ type oauthStateJSON struct {
 	Scopes       []string          `json:"scopes,omitempty"`
 	Config       map[string]string `json:"config,omitempty"`
 	TokenPath    string            `json:"token_path,omitempty"`
+	OAuthClient  string            `json:"oauth_client,omitempty"`
 	ExpiresAt    time.Time         `json:"expires_at"`
 }
 
@@ -125,6 +126,7 @@ func marshalOAuthState(e oauthStateEntry) ([]byte, error) {
 		Scopes:       e.Scopes,
 		Config:       e.Config,
 		TokenPath:    e.TokenPath,
+		OAuthClient:  e.OAuthClient,
 		ExpiresAt:    e.ExpiresAt,
 	})
 }
@@ -143,6 +145,7 @@ func unmarshalOAuthState(data []byte) (oauthStateEntry, error) {
 		Scopes:       j.Scopes,
 		Config:       j.Config,
 		TokenPath:    j.TokenPath,
+		OAuthClient:  j.OAuthClient,
 		ExpiresAt:    j.ExpiresAt,
 	}, nil
 }
