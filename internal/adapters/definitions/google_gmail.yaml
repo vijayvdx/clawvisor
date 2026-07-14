@@ -20,6 +20,9 @@ auth:
       - scope: "https://www.googleapis.com/auth/gmail.compose"
         env_gate: "GMAIL_DRAFTS_ENABLED"
         default: true
+      - scope: "https://www.googleapis.com/auth/gmail.modify"
+        env_gate: "GMAIL_MODIFY_ENABLED"
+        default: true
     endpoint: google
     vault_key: google
     scope_merge: true
@@ -85,4 +88,27 @@ actions:
       to: { type: string, required: true }
       subject: { type: string, required: true }
       body: { type: string }
-      in_reply_to: { type: string }
+      thread_id: { type: string, description: "Gmail thread ID to attach the draft to — required to make the draft appear inline in the conversation" }
+      in_reply_to: { type: string, description: "RFC 2822 Message-ID header value of the message being replied to" }
+      references: { type: string, description: "Optional References header value; if omitted but in_reply_to is set, in_reply_to is mirrored" }
+
+  list_labels:
+    display_name: "List labels"
+    risk: { category: read, sensitivity: low, description: "List Gmail labels (system + user)" }
+    scopes: ["https://www.googleapis.com/auth/gmail.readonly"]
+    env_gate: "GMAIL_MODIFY_ENABLED"
+    default: true
+    override: go
+    params: {}
+
+  modify_message:
+    display_name: "Modify message labels"
+    risk: { category: write, sensitivity: medium, description: "Add or remove labels on an existing message (does not delete or send)" }
+    scopes: ["https://www.googleapis.com/auth/gmail.modify"]
+    env_gate: "GMAIL_MODIFY_ENABLED"
+    default: true
+    override: go
+    params:
+      message_id: { type: string, required: true }
+      add_label_ids: { type: array, description: "Label IDs to add (use list_labels to resolve names to IDs)" }
+      remove_label_ids: { type: array, description: "Label IDs to remove" }

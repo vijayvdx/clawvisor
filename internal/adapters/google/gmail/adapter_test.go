@@ -527,3 +527,147 @@ func TestSendMessage_WithInReplyTo_ResolvesThreadAndQuotesPreviousMessage(t *tes
 		t.Errorf("missing gmail quote HTML in MIME: %s", msg)
 	}
 }
+
+// ── list_labels & modify_message tests ───────────────────────────────────────
+
+func TestListLabels_ReturnsUserAndSystemLabels(t *testing.T) {
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method != http.MethodGet || !strings.HasSuffix(req.URL.Path, "/users/me/labels") {
+				t.Fatalf("unexpected request: %s %s", req.Method, req.URL.String())
+			}
+			body := `{"labels":[
+				{"id":"INBOX","name":"INBOX","type":"system"},
+				{"id":"Label_1","name":"@DeepWork","type":"user","messageListVisibility":"show","labelListVisibility":"labelShow"},
+				{"id":"Label_2","name":"@Follow-up","type":"user"}
+			]}`
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		}),
+	}
+
+	adapter := &GmailAdapter{}
+	result, err := adapter.listLabels(context.Background(), client, map[string]any{})
+	if err != nil {
+		t.Fatalf("listLabels error: %v", err)
+	}
+	data, ok := result.Data.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map data, got %T", result.Data)
+	}
+	labels, ok := data["labels"].([]labelInfo)
+	if !ok {
+		t.Fatalf("expected []labelInfo, got %T", data["labels"])
+	}
+	if len(labels) != 3 {
+		t.Fatalf("got %d labels, want 3", len(labels))
+	}
+	if labels[1].Name != "@DeepWork" || labels[1].ID != "Label_1" || labels[1].Type != "user" {
+		t.Errorf("user label not parsed correctly: %+v", labels[1])
+	}
+	if !strings.Contains(result.Summary, "2 user") {
+		t.Errorf("summary = %q, want to contain '2 user'", result.Summary)
+	}
+}
+
+func TestModifyMessage_SendsAddAndRemoveLabelIDs(t *testing.T) {
+	var sent struct {
+		AddLabelIds    []string `json:"addLabelIds"`
+		RemoveLabelIds []string `json:"removeLabelIds"`
+	}
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method != http.MethodPost || !strings.Contains(req.URL.Path, "/messages/msg-42/modify") {
+				t.Fatalf("unexpected request: %s %s", req.Method, req.URL.String())
+			}
+			data, err := io.ReadAll(req.Body)
+			if err != nil {
+				t.Fatalf("read request body: %v", err)
+			}
+			if err := json.Unmarshal(data, &sent); err != nil {
+				t.Fatalf("unmarshal modify payload: %v", err)
+			}
+			body := `{"id":"msg-42","threadId":"thr-9","labelIds":["Label_1","INBOX"]}`
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		}),
+	}
+
+	adapter := &GmailAdapter{}
+	result, err := adapter.modifyMessage(context.Background(), client, map[string]any{
+		"message_id":       "msg-42",
+		"add_label_ids":    []any{"Label_1"},
+		"remove_label_ids": []any{"UNREAD"},
+	})
+	if err != nil {
+		t.Fatalf("modifyMessage error: %v", err)
+	}
+	if len(sent.AddLabelIds) != 1 || sent.AddLabelIds[0] != "Label_1" {
+		t.Errorf("addLabelIds = %v, want [Label_1]", sent.AddLabelIds)
+	}
+	if len(sent.RemoveLabelIds) != 1 || sent.RemoveLabelIds[0] != "UNREAD" {
+		t.Errorf("removeLabelIds = %v, want [UNREAD]", sent.RemoveLabelIds)
+	}
+	data := result.Data.(map[string]any)
+	if data["message_id"] != "msg-42" {
+		t.Errorf("message_id = %v, want msg-42", data["message_id"])
+	}
+}
+
+func TestModifyMessage_RejectsMissingMessageID(t *testing.T) {
+	adapter := &GmailAdapter{}
+	_, err := adapter.modifyMessage(context.Background(), &http.Client{}, map[string]any{
+		"add_label_ids": []any{"Label_1"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "message_id is required") {
+		t.Errorf("want message_id error, got %v", err)
+	}
+}
+
+func TestModifyMessage_RejectsEmptyLabelLists(t *testing.T) {
+	adapter := &GmailAdapter{}
+	_, err := adapter.modifyMessage(context.Background(), &http.Client{}, map[string]any{
+		"message_id": "msg-42",
+	})
+	if err == nil || !strings.Contains(err.Error(), "at least one of") {
+		t.Errorf("want empty-labels error, got %v", err)
+	}
+}
+
+func TestStringSliceParam_HandlesBothShapes(t *testing.T) {
+	cases := []struct {
+		name string
+		in   any
+		want []string
+	}{
+		{"json []any", []any{"a", "b", "c"}, []string{"a", "b", "c"}},
+		{"native []string", []string{"x", "y"}, []string{"x", "y"}},
+		{"skips empty strings in []any", []any{"a", "", "b"}, []string{"a", "b"}},
+		{"wrong type", 42, nil},
+		{"missing key", nil, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			params := map[string]any{}
+			if c.in != nil {
+				params["k"] = c.in
+			}
+			got := stringSliceParam(params, "k")
+			if len(got) != len(c.want) {
+				t.Fatalf("got %v, want %v", got, c.want)
+			}
+			for i := range got {
+				if got[i] != c.want[i] {
+					t.Errorf("got[%d]=%q, want %q", i, got[i], c.want[i])
+				}
+			}
+		})
+	}
+}

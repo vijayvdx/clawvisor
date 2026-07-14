@@ -317,9 +317,23 @@ func (a *YAMLAdapter) RequiredScopes() []string {
 	if a.def.Auth.Type != "oauth2" || a.def.Auth.OAuth == nil {
 		return nil
 	}
-	// Return scopes from the definition directly — these are known regardless
-	// of whether OAuth app credentials are configured in the vault yet.
-	return a.def.Auth.OAuth.Scopes
+	// Base scopes + any conditional scopes whose env gate is currently active.
+	// Previously this returned only base scopes, which caused resolveOAuthScopes
+	// to think the existing credential was sufficient and skip re-consent when
+	// new conditional scopes (e.g. gmail.modify) were added.
+	scopes := make([]string, len(a.def.Auth.OAuth.Scopes))
+	copy(scopes, a.def.Auth.OAuth.Scopes)
+	for _, cs := range a.def.Auth.OAuth.ConditionalScopes {
+		envVal := os.Getenv(cs.EnvGate)
+		include := cs.Default
+		if envVal != "" {
+			include = !strings.EqualFold(envVal, "false")
+		}
+		if include {
+			scopes = append(scopes, cs.Scope)
+		}
+	}
+	return scopes
 }
 
 // ScopesForAction returns the OAuth scopes required by a specific action,

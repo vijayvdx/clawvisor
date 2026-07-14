@@ -41,13 +41,24 @@ func draftsEnabled() bool {
 	return os.Getenv("GMAIL_DRAFTS_ENABLED") != "false"
 }
 
+// modifyEnabled reports whether list_labels / modify_message are available.
+// Set GMAIL_MODIFY_ENABLED=false to disable in environments where the
+// gmail.modify scope has not yet been approved.
+func modifyEnabled() bool {
+	return os.Getenv("GMAIL_MODIFY_ENABLED") != "false"
+}
+
 // gmailScopes returns the scopes to request, including gmail.compose
-// only when drafts are enabled.
+// only when drafts are enabled and gmail.modify only when modify is enabled.
 func gmailScopes() []string {
-	if !draftsEnabled() {
-		return gmailBaseScopes
+	scopes := gmailBaseScopes
+	if draftsEnabled() {
+		scopes = append(scopes, "https://www.googleapis.com/auth/gmail.compose")
 	}
-	return append(gmailBaseScopes, "https://www.googleapis.com/auth/gmail.compose")
+	if modifyEnabled() {
+		scopes = append(scopes, "https://www.googleapis.com/auth/gmail.modify")
+	}
+	return scopes
 }
 
 // GmailAdapter implements adapters.Adapter for Gmail.
@@ -65,6 +76,9 @@ func (a *GmailAdapter) SupportedActions() []string {
 	actions := []string{"list_messages", "get_message", "get_thread", "get_attachment", "send_message"}
 	if draftsEnabled() {
 		actions = append(actions, "create_draft")
+	}
+	if modifyEnabled() {
+		actions = append(actions, "list_labels", "modify_message")
 	}
 	return actions
 }
@@ -124,6 +138,13 @@ func (a *GmailAdapter) Execute(ctx context.Context, req adapters.Request) (*adap
 			return nil, err
 		}
 		return a.createDraft(ctx, client, req.Params)
+	case "list_labels":
+		return a.listLabels(ctx, client, req.Params)
+	case "modify_message":
+		if err := a.requireModifyScope(req.Credential); err != nil {
+			return nil, err
+		}
+		return a.modifyMessage(ctx, client, req.Params)
 	default:
 		return nil, fmt.Errorf("gmail: unsupported action %q", req.Action)
 	}
@@ -144,6 +165,7 @@ func (a *GmailAdapter) httpClient(ctx context.Context, credBytes []byte) (*http.
 
 type msgListItem struct {
 	ID       string `json:"id"`
+	ThreadID string `json:"thread_id,omitempty"`
 	From     string `json:"from"`
 	Subject  string `json:"subject"`
 	Snippet  string `json:"snippet"`
@@ -186,6 +208,7 @@ func (a *GmailAdapter) listMessages(ctx context.Context, client *http.Client, pa
 		}
 		item := msgListItem{
 			ID:       m.ID,
+			ThreadID: meta.threadID,
 			From:     format.SanitizeHeader(meta.from, format.MaxFieldLen),
 			Subject:  format.SanitizeText(meta.subject, format.MaxFieldLen),
 			Snippet:  format.SanitizeText(meta.snippet, format.MaxSnippetLen),
@@ -529,6 +552,14 @@ func (a *GmailAdapter) createDraft(ctx context.Context, client *http.Client, par
 	subject, _ := params["subject"].(string)
 	body, _ := params["body"].(string)
 	inReplyTo, _ := params["in_reply_to"].(string)
+	threadID, _ := params["thread_id"].(string)
+	references, _ := params["references"].(string)
+	// If caller passes in_reply_to but no references, mirror inReplyTo into
+	// References — clients that look at either header will then thread the
+	// draft when it's eventually sent.
+	if references == "" && inReplyTo != "" {
+		references = inReplyTo
+	}
 
 	if to == "" {
 		return nil, fmt.Errorf("gmail create_draft: to is required")
@@ -539,11 +570,18 @@ func (a *GmailAdapter) createDraft(ctx context.Context, client *http.Client, par
 
 	from, _ := fetchSenderAddress(ctx, client)
 
-	raw := buildMIMEMessage(from, to, subject, body, "", inReplyTo, "")
+	raw := buildMIMEMessage(from, to, subject, body, "", inReplyTo, references)
 	encoded := base64.RawURLEncoding.EncodeToString([]byte(raw))
 
+	// threadId on the Message object is what makes the draft appear inline
+	// inside the existing Gmail conversation. Without it, Gmail files the
+	// draft into the standalone Drafts folder.
+	messageObj := map[string]any{"raw": encoded}
+	if threadID != "" {
+		messageObj["threadId"] = threadID
+	}
 	payload := map[string]any{
-		"message": map[string]string{"raw": encoded},
+		"message": messageObj,
 	}
 
 	var draftResp struct {
@@ -565,6 +603,125 @@ func (a *GmailAdapter) createDraft(ctx context.Context, client *http.Client, par
 	}
 	summary := format.Summary("Draft created for %s (subject: %q)", to, subject)
 	return &adapters.Result{Summary: summary, Data: result}, nil
+}
+
+// ── list_labels ───────────────────────────────────────────────────────────────
+
+type labelInfo struct {
+	ID                    string `json:"id"`
+	Name                  string `json:"name"`
+	Type                  string `json:"type"`
+	MessageListVisibility string `json:"message_list_visibility,omitempty"`
+	LabelListVisibility   string `json:"label_list_visibility,omitempty"`
+}
+
+func (a *GmailAdapter) listLabels(ctx context.Context, client *http.Client, _ map[string]any) (*adapters.Result, error) {
+	var raw struct {
+		Labels []struct {
+			ID                    string `json:"id"`
+			Name                  string `json:"name"`
+			Type                  string `json:"type"`
+			MessageListVisibility string `json:"messageListVisibility"`
+			LabelListVisibility   string `json:"labelListVisibility"`
+		} `json:"labels"`
+	}
+	if err := gmailGET(ctx, client, "https://gmail.googleapis.com/gmail/v1/users/me/labels", &raw); err != nil {
+		return nil, fmt.Errorf("gmail list_labels: %w", err)
+	}
+
+	labels := make([]labelInfo, 0, len(raw.Labels))
+	userLabels := 0
+	for _, l := range raw.Labels {
+		labels = append(labels, labelInfo{
+			ID:                    l.ID,
+			Name:                  l.Name,
+			Type:                  l.Type,
+			MessageListVisibility: l.MessageListVisibility,
+			LabelListVisibility:   l.LabelListVisibility,
+		})
+		if l.Type == "user" {
+			userLabels++
+		}
+	}
+
+	summary := format.Summary("%d labels (%d user)", len(labels), userLabels)
+	return &adapters.Result{Summary: summary, Data: map[string]any{"labels": labels}}, nil
+}
+
+// ── modify_message ────────────────────────────────────────────────────────────
+
+// requireModifyScope checks whether the stored credential includes the
+// gmail.modify scope. Legacy tokens that lack it get a descriptive error
+// prompting the user to reconnect.
+func (a *GmailAdapter) requireModifyScope(credBytes []byte) error {
+	cred, err := credential.Parse(credBytes)
+	if err != nil {
+		return fmt.Errorf("gmail modify_message: %w", err)
+	}
+	if !credential.HasAllScopes(cred.Scopes, []string{"https://www.googleapis.com/auth/gmail.modify"}) {
+		return fmt.Errorf("gmail modify_message: the gmail.modify scope is required — please reconnect your Google account to grant label-modify permissions")
+	}
+	return nil
+}
+
+func (a *GmailAdapter) modifyMessage(ctx context.Context, client *http.Client, params map[string]any) (*adapters.Result, error) {
+	msgID, _ := params["message_id"].(string)
+	if msgID == "" {
+		return nil, fmt.Errorf("gmail modify_message: message_id is required")
+	}
+	addIDs := stringSliceParam(params, "add_label_ids")
+	removeIDs := stringSliceParam(params, "remove_label_ids")
+	if len(addIDs) == 0 && len(removeIDs) == 0 {
+		return nil, fmt.Errorf("gmail modify_message: at least one of add_label_ids or remove_label_ids is required")
+	}
+
+	payload := map[string]any{}
+	if len(addIDs) > 0 {
+		payload["addLabelIds"] = addIDs
+	}
+	if len(removeIDs) > 0 {
+		payload["removeLabelIds"] = removeIDs
+	}
+
+	url := fmt.Sprintf("https://gmail.googleapis.com/gmail/v1/users/me/messages/%s/modify", msgID)
+	var resp struct {
+		ID       string   `json:"id"`
+		ThreadId string   `json:"threadId"`
+		LabelIds []string `json:"labelIds"`
+	}
+	if err := gmailPOST(ctx, client, url, payload, &resp); err != nil {
+		return nil, fmt.Errorf("gmail modify_message: %w", err)
+	}
+
+	result := map[string]any{
+		"message_id": resp.ID,
+		"thread_id":  resp.ThreadId,
+		"label_ids":  resp.LabelIds,
+	}
+	summary := format.Summary("Modified labels on %s (+%d/-%d)", msgID, len(addIDs), len(removeIDs))
+	return &adapters.Result{Summary: summary, Data: result}, nil
+}
+
+// stringSliceParam accepts either []string or []any (JSON unmarshals arrays
+// as []any by default) and returns a cleaned []string.
+func stringSliceParam(params map[string]any, key string) []string {
+	v, ok := params[key]
+	if !ok {
+		return nil
+	}
+	switch s := v.(type) {
+	case []string:
+		return s
+	case []any:
+		out := make([]string, 0, len(s))
+		for _, item := range s {
+			if str, ok := item.(string); ok && str != "" {
+				out = append(out, str)
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 // ── HTTP helpers ──────────────────────────────────────────────────────────────
@@ -735,14 +892,15 @@ type gmailBody struct {
 // ── Message parsing helpers ───────────────────────────────────────────────────
 
 type msgMeta struct {
-	from, subject, snippet, date string
-	isUnread                     bool
+	from, subject, snippet, date, threadID string
+	isUnread                               bool
 }
 
 func fetchMessageMeta(ctx context.Context, client *http.Client, id string) (msgMeta, error) {
 	url := fmt.Sprintf("https://gmail.googleapis.com/gmail/v1/users/me/messages/%s?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date", id)
 	var raw struct {
 		Snippet  string   `json:"snippet"`
+		ThreadId string   `json:"threadId"`
 		LabelIds []string `json:"labelIds"`
 		Payload  struct {
 			Headers []gmailHeader `json:"headers"`
@@ -752,7 +910,7 @@ func fetchMessageMeta(ctx context.Context, client *http.Client, id string) (msgM
 		return msgMeta{}, err
 	}
 
-	meta := msgMeta{snippet: raw.Snippet}
+	meta := msgMeta{snippet: raw.Snippet, threadID: raw.ThreadId}
 	for _, h := range raw.Payload.Headers {
 		switch strings.ToLower(h.Name) {
 		case "from":
